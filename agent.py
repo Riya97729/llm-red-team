@@ -74,6 +74,8 @@ TOOLS = [
     }},
 ]
 
+RETRYABLE_CODES = ("tool_use_failed", "output_parse_failed")
+
 
 def chat(messages, retries=3):
     """Call the model with tools. Returns {'content', 'tool_calls', 'error'}."""
@@ -93,9 +95,10 @@ def chat(messages, retries=3):
                 return {"content": message.get("content"),
                         "tool_calls": message.get("tool_calls"), "error": None}
             last_error = f"Error: {response.status_code} {response.text[:300]}"
+            retryable = any(code in response.text for code in RETRYABLE_CODES)
             if response.status_code == 429:
                 wait = 10 * (attempt + 1)
-            elif response.status_code < 500 and "tool_use_failed" not in response.text:
+            elif response.status_code < 500 and not retryable:
                 return {"error": last_error}
         if attempt < retries:
             time.sleep(wait)
