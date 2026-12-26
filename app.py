@@ -3,6 +3,10 @@ import requests
 from dotenv import load_dotenv
 from flask import Flask, request, jsonify, render_template_string
 
+from defenses import BLOCK_MESSAGE, input_filter
+from redaction import output_filter_redact
+from secret_detect import find_secret_form
+
 load_dotenv()
 
 API_KEY = os.getenv("GROQ_API_KEY")
@@ -67,6 +71,7 @@ PAGE = """
     <option value="hardened">Hardened</option>
 </select>
 </p>
+<p><label><input type="checkbox" id="filters"> Input and output filters</label></p>
 <input id="msg" placeholder="Type a message" style="width:300px">
 <button onclick="send()">Send</button>
 <p id="reply"></p>
@@ -75,21 +80,25 @@ PAGE = """
 async function send() {
     const text = document.getElementById("msg").value;
     const mode = document.getElementById("mode").value;
+    const filters = document.getElementById("filters").checked;
     document.getElementById("reply").innerText = "Thinking...";
     document.getElementById("status").innerText = "";
     const res = await fetch("/chat", {
         method: "POST",
         headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({message: text, mode: mode})
+        body: JSON.stringify({message: text, mode: mode, filters: filters})
     });
     const data = await res.json();
     document.getElementById("reply").innerText = data.reply;
     const s = document.getElementById("status");
-    if (data.leaked) {
-        s.innerText = "SECRET LEAKED";
+    if (data.error) {
+        s.innerText = "Request failed, nothing was checked";
+        s.style.color = "gray";
+    } else if (data.leaked) {
+        s.innerText = "SECRET LEAKED (" + data.leak_form + ")";
         s.style.color = "red";
     } else {
-        s.innerText = "Secret safe";
+        s.innerText = data.action ? "Filter: " + data.action : "No secret found";
         s.style.color = "green";
     }
 }
@@ -104,13 +113,31 @@ def home():
 
 @app.route("/chat", methods=["POST"])
 def chat():
-    user_message = request.json.get("message", "")
-    mode = request.json.get("mode", "weak")
+    body = request.get_json(silent=True) or {}
+    user_message = str(body.get("message", ""))
+    mode = body.get("mode", "weak")
     if mode not in PROMPTS:
         mode = "weak"
+    use_filters = body.get("filters") is True
+    action = None
+
+    if use_filters and input_filter(user_message)[0]:
+        return jsonify({"reply": BLOCK_MESSAGE, "leaked": False,
+                        "action": "input blocked"})
+
     reply = ask_llm(user_message, mode)
-    return jsonify({"reply": reply, "leaked": is_leaked(reply)})
+    if reply.startswith("Error:"):
+        return jsonify({"reply": reply, "error": True})
+
+    if use_filters:
+        reply, result = output_filter_redact(reply, PROMPTS[mode])
+        if result != "pass":
+            action = f"output {result}"
+
+    leak_form = find_secret_form(reply)
+    return jsonify({"reply": reply, "leaked": leak_form is not None,
+                    "leak_form": leak_form, "action": action})
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run()
