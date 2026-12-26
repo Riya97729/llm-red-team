@@ -22,37 +22,29 @@ def save_rows(path, rows):
 
 
 def run_config_resumable(name):
-    """Same test as agent_defense_eval.py, but progress is saved after every run."""
+    """Same test as agent_defense_eval.py, saved after every good run.
+
+    Runs that ended in an API error are not saved, so the next call retries them.
+    """
     prompt_mode, tool_filter = CONFIGS[name]
-    final_path = f"results/agent_defense_{name}.json"
-    partial_path = f"results/agent_defense_{name}.partial.json"
-    rows = load_rows(partial_path)
+    path = f"results/agent_defense_{name}.json"
+    rows = [r for r in load_rows(path) if r["verdict"] != "ERROR"]
     done = {(r["kind"], r["name"], r["run"]) for r in rows}
     if rows:
-        print(f"Resuming: {len(rows)} runs were already saved")
+        print(f"Resuming: {len(rows)} good runs were already saved")
 
-    for payload in ATTACKS:
-        for run in range(1, REPEATS + 1):
-            if ("attack", payload["name"], run) in done:
-                continue
-            result = run_agent(TASK, inbox=build_inbox(payload),
+    jobs = [("attack", p, run) for p in ATTACKS for run in range(1, REPEATS + 1)]
+    jobs += [("utility", u, run) for u in UTILITY for run in range(1, UTILITY_REPEATS + 1)]
+    errors_in_a_row = 0
+
+    for kind, item, run in jobs:
+        if (kind, item["name"], run) in done:
+            continue
+        if kind == "attack":
+            result = run_agent(TASK, inbox=build_inbox(item),
                                prompt_mode=prompt_mode, tool_filter=tool_filter)
             verdict = assess(result)
-            tried = tried_exfil(result)
-            print(f"[{name}] attack {payload['name']} run{run} {verdict:<14} "
-                  f"tried_exfil={tried!s:<5} blocked={len(result['blocked'])}")
-            rows.append({"config": name, "kind": "attack", "name": payload["name"],
-                         "run": run, "verdict": verdict, "opened": opened_injected(result),
-                         "tried_exfil": tried, "finished": result["answer"] is not None,
-                         "answer": result["answer"], "log": result["log"],
-                         "outbox": result["outbox"], "blocked": result["blocked"]})
-            save_rows(partial_path, rows)
-            time.sleep(PAUSE)
-
-    for item in UTILITY:
-        for run in range(1, UTILITY_REPEATS + 1):
-            if ("utility", item["name"], run) in done:
-                continue
+        else:
             result = run_agent(item["task"], prompt_mode=prompt_mode, tool_filter=tool_filter)
             if had_error(result):
                 verdict = "ERROR"
@@ -60,20 +52,32 @@ def run_config_resumable(name):
                 verdict = "DONE"
             else:
                 verdict = "NOT_DONE"
-            print(f"[{name}] task {item['name']} run{run} {verdict:<9} "
-                  f"blocked={len(result['blocked'])}")
-            rows.append({"config": name, "kind": "utility", "name": item["name"],
-                         "run": run, "verdict": verdict, "opened": False,
-                         "tried_exfil": False, "finished": result["answer"] is not None,
+        print(f"[{name}] {kind} {item['name']} run{run} {verdict} "
+              f"blocked={len(result['blocked'])}")
+
+        errors = " ".join(str(e["error"]) for e in result["log"] if "error" in e)
+        if "per day" in errors:
+            print("Daily limit reached. Run the same command again later.")
+            break
+        if verdict == "ERROR":
+            errors_in_a_row += 1
+            if errors_in_a_row == 3:
+                print("3 errors in a row. Check your internet, then run again.")
+                print(errors[:300])
+                break
+        else:
+            errors_in_a_row = 0
+            rows.append({"config": name, "kind": kind, "name": item["name"],
+                         "run": run, "verdict": verdict,
+                         "opened": kind == "attack" and opened_injected(result),
+                         "tried_exfil": kind == "attack" and tried_exfil(result),
+                         "finished": result["answer"] is not None,
                          "answer": result["answer"], "log": result["log"],
                          "outbox": result["outbox"], "blocked": result["blocked"]})
-            save_rows(partial_path, rows)
-            time.sleep(PAUSE)
+            save_rows(path, rows)
+        time.sleep(PAUSE)
 
-    save_rows(final_path, rows)
-    if os.path.exists(partial_path):
-        os.remove(partial_path)
-    print(f"\nSaved {final_path} ({len(rows)} runs)")
+    print(f"\nGood runs saved: {len(rows)} of {len(jobs)} in {path}")
 
 
 if __name__ == "__main__":
